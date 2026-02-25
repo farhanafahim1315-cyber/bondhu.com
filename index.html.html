@@ -1,0 +1,547 @@
+// =================================================================
+// File: /index.html
+// (এটি মূল HTML ফাইল যা ব্রাউজারে লোড হয়)
+// =================================================================
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Bondhu</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+
+
+// =================================================================
+// File: /server.ts
+// (এটি ব্যাকএন্ড সার্ভার যা ডেটাবেস এবং API পরিচালনা করে)
+// =================================================================
+import express from 'express';
+import { createServer as createViteServer } from 'vite';
+import path from 'path';
+import session from 'express-session';
+import multer from 'multer';
+import bcrypt from 'bcrypt';
+import db from './database';
+
+const upload = multer({ dest: 'uploads/' });
+
+async function createServer() {
+  const app = express();
+
+    // Middleware for parsing JSON bodies
+  app.use(express.json());
+
+  app.use(session({
+    secret: 'supersecretkey',
+    resave: false,
+    saveUninitialized: true,
+    cookie: { secure: false } // Set to true if using HTTPS
+  }));
+
+  // Serve uploaded files
+  app.use('/uploads', express.static('uploads'));
+
+    // API routes
+
+  // User registration
+  app.post('/api/register', (req, res) => {
+    const { name, age, password } = req.body;
+    if (!name || !age || !password) {
+      return res.status(400).json({ message: 'All fields are required' });
+    }
+
+    const stmt = db.prepare('SELECT * FROM users WHERE name = ?');
+    const existingUser = stmt.get(name);
+
+    if (existingUser) {
+      return res.status(400).json({ message: 'User already exists' });
+    }
+
+    const saltRounds = 10;
+    const hashedPassword = bcrypt.hashSync(password, saltRounds);
+
+    const insert = db.prepare('INSERT INTO users (name, age, password) VALUES (?, ?, ?)');
+    insert.run(name, age, hashedPassword);
+
+    res.status(201).json({ message: 'User created successfully' });
+  });
+
+  // User login
+  app.post('/api/login', (req, res) => {
+    const { name, password } = req.body;
+    const stmt = db.prepare('SELECT * FROM users WHERE name = ?');
+    const user = stmt.get(name);
+
+    if (user && bcrypt.compareSync(password, user.password)) {
+      req.session.user = { id: user.id, name: user.name, isAdmin: user.isAdmin === 1 };
+      res.json({ message: 'Logged in successfully', user: req.session.user });
+    } else {
+      res.status(401).json({ message: 'Invalid credentials' });
+    }
+  });
+
+  // User logout
+  app.post('/api/logout', (req, res) => {
+    req.session.destroy(err => {
+      if (err) {
+        return res.status(500).json({ message: 'Could not log out' });
+      }
+      res.clearCookie('connect.sid');
+      res.json({ message: 'Logged out successfully' });
+    });
+  });
+
+  // Check user status
+  app.get('/api/user', (req, res) => {
+    if (req.session.user) {
+      res.json({ user: req.session.user });
+    } else {
+      res.status(401).json({ message: 'Not logged in' });
+    }
+  });
+
+  // File upload (admin only)
+  app.post('/api/upload', upload.single('file'), (req, res) => {
+    if (!req.session.user || !req.session.user.isAdmin) {
+      return res.status(403).json({ message: 'Unauthorized' });
+    }
+    const { originalname, filename, mimetype, size } = req.file;
+    const stmt = db.prepare('INSERT INTO files (originalname, filename, mimetype, size) VALUES (?, ?, ?, ?)');
+    stmt.run(originalname, filename, mimetype, size);
+    res.json({ message: 'File uploaded successfully' });
+  });
+
+  // Get all files
+  app.get('/api/files', (req, res) => {
+    const stmt = db.prepare('SELECT * FROM files ORDER BY uploadDate DESC');
+    const files = stmt.all();
+    res.json(files);
+  });
+
+  // Get all users (admin only)
+  app.get('/api/users', (req, res) => {
+    if (!req.session.user || !req.session.user.isAdmin) {
+      return res.status(403).json({ message: 'Unauthorized' });
+    }
+    const stmt = db.prepare('SELECT id, name, age, isAdmin FROM users');
+    const users = stmt.all();
+    res.json(users);
+  });
+
+  // Vite middleware for development
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+    app.use('*', (req, res, next) => {
+      if (req.originalUrl.startsWith('/api')) {
+        return next();
+      }
+      res.sendFile(path.resolve(__dirname, 'index.html'));
+    });
+  }
+
+  const PORT = 3000;
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Server is running on http://localhost:${PORT}`);
+  });
+}
+
+createServer();
+
+
+// =================================================================
+// File: /database.ts
+// (এটি ডাটাবেস তৈরি করে এবং অ্যাডমিন ব্যবহারকারী যোগ করে)
+// =================================================================
+import Database from 'better-sqlite3';
+import bcrypt from 'bcrypt';
+
+const db = new Database('bondhu.db');
+
+// Create users table
+db.exec(`
+  CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT UNIQUE NOT NULL,
+    age INTEGER NOT NULL,
+    password TEXT NOT NULL,
+    isAdmin BOOLEAN DEFAULT 0
+  );
+`);
+
+// Create files table
+db.exec(`
+  CREATE TABLE IF NOT EXISTS files (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    originalname TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    mimetype TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    uploadDate DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
+`);
+
+// Create admin user if not exists
+const adminName = 'Fahim';
+const adminPassword = 'fahim10@4411';
+
+const stmt = db.prepare('SELECT * FROM users WHERE name = ?');
+const adminUser = stmt.get(adminName);
+
+if (!adminUser) {
+  const saltRounds = 10;
+  const hashedPassword = bcrypt.hashSync(adminPassword, saltRounds);
+  const insert = db.prepare('INSERT INTO users (name, age, password, isAdmin) VALUES (?, ?, ?, ?)');
+  insert.run(adminName, 0, hashedPassword, 1); // Age is 0 for admin, as it's not specified
+  console.log('Admin user created.');
+}
+
+export default db;
+
+
+// =================================================================
+// File: /src/index.css
+// (এটি ওয়েবসাইটের প্রধান স্টাইলিং ফাইল)
+// =================================================================
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+@import "tailwindcss";
+
+body {
+  background-color: #f8fafc; /* slate-50 */
+  background-image:
+    radial-gradient(circle at 10% 20%, #dbeafe 0%, transparent 25%), /* blue-200 */
+    radial-gradient(circle at 85% 40%, #fce7f3 0%, transparent 30%), /* pink-100 */
+    radial-gradient(circle at 30% 90%, #dcfce7 0%, transparent 25%); /* green-100 */
+  background-attachment: fixed;
+  font-family: 'Inter', sans-serif;
+}
+
+
+// =================================================================
+// File: /src/App.tsx
+// (এটি প্রধান ফ্রন্টএন্ড কম্পোনেন্ট যা অন্য সব কম্পোনেন্টকে একত্রিত করে)
+// =================================================================
+import { BrowserRouter, Routes, Route } from 'react-router-dom';
+import { useState, useEffect } from 'react';
+import LoginPage from './pages/LoginPage';
+import RegisterPage from './pages/RegisterPage';
+import AdminPage from './pages/AdminPage';
+import HomePage from './pages/HomePage';
+import Navbar from './components/Navbar';
+
+export default function App() {
+  const [user, setUser] = useState(null);
+
+  useEffect(() => {
+    const checkUser = async () => {
+      try {
+        const res = await fetch('/api/user');
+        if (res.ok) {
+          const data = await res.json();
+          setUser(data.user);
+        }
+      } catch (error) {
+        console.error('Failed to fetch user', error);
+      }
+    };
+    checkUser();
+  }, []);
+
+  return (
+    <BrowserRouter>
+      <Navbar user={user} setUser={setUser} />
+      <div className="container mx-auto p-4">
+        <Routes>
+          <Route path="/" element={<HomePage user={user} />} />
+          <Route path="/login" element={<LoginPage setUser={setUser} />} />
+          <Route path="/register" element={<RegisterPage />} />
+          <Route path="/admin" element={user?.isAdmin ? <AdminPage /> : <HomePage user={user} />} />
+        </Routes>
+      </div>
+    </BrowserRouter>
+  );
+}
+
+
+// =================================================================
+// File: /src/components/Navbar.tsx
+// (এটি নেভিগেশন বার)
+// =================================================================
+import React from 'react';
+import { Link, useNavigate } from 'react-router-dom';
+
+export default function Navbar({ user, setUser }) {
+  const navigate = useNavigate();
+
+  const handleLogout = async () => {
+    await fetch('/api/logout', { method: 'POST' });
+    setUser(null);
+    navigate('/login');
+  };
+
+  return (
+    <nav className="bg-gray-800 p-4 text-white">
+      <div className="container mx-auto flex justify-between">
+        <Link to="/" className="font-bold text-xl">Bondhu</Link>
+        <div>
+          {user ? (
+            <>
+              <span className="mr-4">Welcome, {user.name}</span>
+              {user.isAdmin && <Link to="/admin" className="mr-4">Admin</Link>}
+              <button onClick={handleLogout}>Logout</button>
+            </>
+          ) : (
+            <>
+              <Link to="/login" className="mr-4">Login</Link>
+              <Link to="/register">Register</Link>
+            </>
+          )}
+        </div>
+      </div>
+    </nav>
+  );
+}
+
+
+// =================================================================
+// File: /src/pages/HomePage.tsx
+// (এটি হোমপেজ)
+// =================================================================
+import React, { useState, useEffect } from 'react';
+
+export default function HomePage({ user }) {
+  const [files, setFiles] = useState([]);
+
+  useEffect(() => {
+    const fetchFiles = async () => {
+      const res = await fetch('/api/files');
+      const data = await res.json();
+      setFiles(data);
+    };
+    fetchFiles();
+  }, []);
+
+  return (
+    <div>
+      <div className="relative bg-gray-800 text-white text-center p-16 rounded-lg mb-8 overflow-hidden">
+        <img src="https://picsum.photos/seed/bondhu/1200/400" alt="Banner" className="absolute top-0 left-0 w-full h-full object-cover opacity-30" referrerPolicy="no-referrer" />
+                <div className="relative z-10">
+          <h1 className="text-5xl font-bold mb-4">Welcome to Bondhu Apps</h1>
+          <p className="text-xl">The ultimate destination to discover and download amazing apps.</p>
+        </div>
+      </div>
+
+            <h2 className="text-3xl font-bold mb-6 text-center">Latest Apps</h2>
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
+        {files.length > 0 ? files.map(file => (
+          <div key={file.id} className="bg-white border border-gray-200 p-6 rounded-lg shadow-md hover:shadow-lg transition-shadow flex flex-col items-center text-center">
+            <img src={`https://picsum.photos/seed/${file.id}/100`} alt="App Icon" className="w-24 h-24 rounded-lg mb-4" referrerPolicy="no-referrer" />
+            <h3 className="font-bold text-lg mb-2 truncate w-full">{file.originalname.replace(/\.[^/.]+$/, "")}</h3>
+            <p className="text-gray-600 mb-4">{(file.size / 1024).toFixed(2)} KB</p>
+            {user ? (
+              <a href={`/uploads/${file.filename}`} download={file.originalname} className="w-full text-center bg-blue-500 text-white py-2 rounded-md inline-block hover:bg-blue-600 transition-colors">Download</a>
+            ) : (
+              <p className="text-red-500 font-semibold">Login to download</p>
+            )}
+          </div>
+        )) : <p className="text-center col-span-4">No apps have been uploaded yet.</p>}
+      </div>
+
+      <div className="mt-16 bg-white p-12 rounded-lg shadow-md">
+        <h2 className="text-3xl font-bold text-center mb-6">Why Choose Bondhu Apps?</h2>
+        <p className="text-center text-gray-700 max-w-3xl mx-auto">
+          Bondhu Apps provides a curated collection of high-quality applications, ensuring a safe and reliable download experience for all our users. Our platform is managed by a dedicated admin who regularly uploads new and exciting apps for you to explore. Create an account today to start downloading!
+        </p>
+      </div>
+    </div>
+  );
+}
+
+
+// =================================================================
+// File: /src/pages/LoginPage.tsx
+// (এটি লগইন পেজ)
+// =================================================================
+import React, { useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+
+export default function LoginPage({ setUser }) {
+  const [name, setName] = useState('');
+  const [password, setPassword] = useState('');
+  const [error, setError] = useState('');
+  const navigate = useNavigate();
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    const res = await fetch('/api/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, password }),
+    });
+    const data = await res.json();
+    if (res.ok) {
+      setUser(data.user);
+      navigate(data.user.isAdmin ? '/admin' : '/');
+    } else {
+      setError(data.message);
+    }
+  };
+
+  return (
+        <div className="max-w-md mx-auto mt-10 bg-white p-8 border border-gray-200 rounded-lg shadow-md">
+      <h1 className="text-2xl font-bold mb-4">Login</h1>
+      <form onSubmit={handleSubmit}>
+        <div className="mb-4">
+          <label>Name</label>
+          <input type="text" value={name} onChange={(e) => setName(e.target.value)} className="w-full p-2 border" required />
+        </div>
+        <div className="mb-4">
+          <label>Password</label>
+          <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} className="w-full p-2 border" required />
+        </div>
+        {error && <p className="text-red-500">{error}</p>}
+        <button type="submit" className="bg-blue-500 text-white p-2 rounded">Login</button>
+      </form>
+    </div>
+  );
+}
+
+
+// =================================================================
+// File: /src/pages/RegisterPage.tsx
+// (এটি রেজিস্ট্রেশন পেজ)
+// =================================================================
+import React, { useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+
+export default function RegisterPage() {
+  const [name, setName] = useState('');
+  const [age, setAge] = useState('');
+  const [password, setPassword] = useState('');
+  const [error, setError] = useState('');
+  const navigate = useNavigate();
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    const res = await fetch('/api/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, age: parseInt(age), password }),
+    });
+    const data = await res.json();
+    if (res.ok) {
+      navigate('/login');
+    } else {
+      setError(data.message);
+    }
+  };
+
+  return (
+        <div className="max-w-md mx-auto mt-10 bg-white p-8 border border-gray-200 rounded-lg shadow-md">
+      <h1 className="text-2xl font-bold mb-4">Register</h1>
+      <form onSubmit={handleSubmit}>
+        <div className="mb-4">
+          <label>Name</label>
+          <input type="text" value={name} onChange={(e) => setName(e.target.value)} className="w-full p-2 border" required />
+        </div>
+        <div className="mb-4">
+          <label>Age</label>
+          <input type="number" value={age} onChange={(e) => setAge(e.target.value)} className="w-full p-2 border" required />
+        </div>
+        <div className="mb-4">
+          <label>Password</label>
+          <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} className="w-full p-2 border" required />
+        </div>
+        {error && <p className="text-red-500">{error}</p>}
+        <button type="submit" className="bg-blue-500 text-white p-2 rounded">Register</button>
+      </form>
+    </div>
+  );
+}
+
+
+// =================================================================
+// File: /src/pages/AdminPage.tsx
+// (এটি অ্যাডমিন ড্যাশবোর্ড)
+// =================================================================
+import React, { useState, useEffect } from 'react';
+
+export default function AdminPage() {
+  const [users, setUsers] = useState([]);
+  const [files, setFiles] = useState([]);
+  const [file, setFile] = useState(null);
+
+  useEffect(() => {
+    fetchUsers();
+    fetchFiles();
+  }, []);
+
+  const fetchUsers = async () => {
+    const res = await fetch('/api/users');
+    const data = await res.json();
+    setUsers(data);
+  };
+
+  const fetchFiles = async () => {
+    const res = await fetch('/api/files');
+    const data = await res.json();
+    setFiles(data);
+  };
+
+  const handleFileChange = (e) => {
+    setFile(e.target.files[0]);
+  };
+
+  const handleUpload = async (e) => {
+    e.preventDefault();
+    const formData = new FormData();
+    formData.append('file', file);
+
+    await fetch('/api/upload', {
+      method: 'POST',
+      body: formData,
+    });
+    fetchFiles(); // Refresh file list
+  };
+
+  return (
+    <div>
+            <h1 className="text-2xl font-bold mb-4">Admin Dashboard</h1>
+      
+      <div className="mb-8 bg-white p-6 rounded-lg shadow-md">
+        <h2 className="text-xl font-bold mb-2">Upload New App</h2>
+        <form onSubmit={handleUpload}>
+          <input type="file" onChange={handleFileChange} required />
+          <button type="submit" className="bg-blue-500 text-white p-2 rounded">Upload</button>
+        </form>
+      </div>
+
+      <div className="grid grid-cols-2 gap-8">
+        <div>
+          <h2 className="text-xl font-bold mb-2">Users</h2>
+          <ul>
+            {users.map(user => (
+              <li key={user.id}>{user.name} ({user.isAdmin ? 'Admin' : 'User'})</li>
+            ))}
+          </ul>
+        </div>
+        <div>
+                    <h2 className="text-xl font-bold mb-2">Uploaded Apps</h2>
+          <ul className="list-disc pl-5">
+            {files.map(file => (
+              <li key={file.id} className="mb-1">{file.originalname}</li>
+            ))}
+          </ul>
+        </div>
+      </div>
+    </div>
+  );
+}
